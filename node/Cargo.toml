@@ -1,0 +1,48 @@
+[package]
+name = "drema-node"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Drema community node: passes encrypted connections of the apps on to Drema without opening them"
+
+# A workspace of its own: the image is built from this directory alone (Dockerfile), and the node
+# shares nothing with the server but the protocol in docs/community-nodes.md.
+[workspace]
+
+[dependencies]
+# HMAC, SHA-256, Ed25519 (the signed list of servers) and randomness: one audited library, also
+# the one under rustls.
+ring = "0.17.14"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1.0.12"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "io-util", "sync"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+# Keep-alive, backlog and dual-stack listeners.
+socket2 = { version = "0.6.5", features = ["all"] }
+# The soft limit of open files is raised to the hard one at start.
+rustix = { version = "1.1.6", features = ["process"] }
+base64 = "0.22.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+httpdate = "1.0.3"
+
+[dev-dependencies]
+rcgen = "0.14"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+# Unwinding, not abort: a fault in one connection's task must not take the process down.
+panic = "unwind"
