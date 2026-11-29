@@ -532,6 +532,7 @@ pub fn base_env(key: &NodeKey, edges: &[&Edge], api: &Api, list_key: &ListKey) -
         ("DREMA_PROBE_URL".into(), "off".into()),
         ("DREMA_HEARTBEAT_SECONDS".into(), "1".into()),
         ("DREMA_STATS_SECONDS".into(), "5".into()),
+        ("DREMA_STATE_DIR".into(), "off".into()),
     ]
 }
 

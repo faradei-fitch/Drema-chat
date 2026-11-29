@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,7 +20,7 @@ use crate::limits::{Limits, Refusal};
 use crate::pool::Pool;
 use crate::stats::{bump, rss_bytes, Stats};
 use crate::upstream::Upstreams;
-use crate::{directory, health, heartbeat, log, probe, relay};
+use crate::{directory, health, heartbeat, log, port, probe, relay};
 
 pub struct Node {
     pub config: Config,
@@ -38,6 +38,9 @@ pub struct Node {
     pub sem: Arc<Semaphore>,
     pub shedding: AtomicBool,
     pub listening: AtomicBool,
+    /// The port devices come to, once it is bound (0 before).
+    pub port: AtomicU16,
+    pub cpu: crate::stats::CpuMeter,
     pub draining: AtomicBool,
     pub stop: CancellationToken,
     pub force: CancellationToken,
@@ -62,6 +65,8 @@ impl Node {
             sem: Arc::new(Semaphore::new(config.max_conns)),
             shedding: AtomicBool::new(false),
             listening: AtomicBool::new(false),
+            port: AtomicU16::new(0),
+            cpu: crate::stats::CpuMeter::default(),
             draining: AtomicBool::new(false),
             stop: CancellationToken::new(),
             force: CancellationToken::new(),
@@ -84,6 +89,14 @@ impl Node {
     pub fn now_unix(&self) -> u64 {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
         now.saturating_add(self.clock_offset.load(Relaxed)).max(0) as u64
+    }
+
+    /// The port devices come to: the bound one, or the configured one before it is bound.
+    pub fn public_port(&self) -> u16 {
+        match self.port.load(Relaxed) {
+            0 => self.config.listen.port(),
+            p => p,
+        }
     }
 
     pub fn status(&self) -> String {
@@ -165,15 +178,7 @@ where
         }
         match bind(addr) {
             Ok(listener) => {
-                let actual = listener.local_addr().map(|a| a.to_string()).unwrap_or_default();
-                log::info("listening", json!({"what": what, "address": actual}));
-                if what == "tls" {
-                    node.listening.store(true, Relaxed);
-                }
-                accept_loop(&node, listener, &stop, &on_accept).await;
-                if what == "tls" {
-                    node.listening.store(false, Relaxed);
-                }
+                serve(&node, listener, what, &stop, &on_accept).await;
                 return;
             }
             Err(e) => {
@@ -190,6 +195,25 @@ where
                 }
             }
         }
+    }
+}
+
+/// Takes connections on a bound listener until `stop`.
+async fn serve<F>(node: &Arc<Node>, listener: TcpListener, what: &'static str, stop: &CancellationToken, on_accept: &F)
+where
+    F: Fn(&Arc<Node>, TcpStream, SocketAddr),
+{
+    let actual = listener.local_addr().ok();
+    log::info("listening", json!({"what": what, "address": actual.map(|a| a.to_string()).unwrap_or_default()}));
+    if what == "tls" {
+        if let Some(a) = actual {
+            node.port.store(a.port(), Relaxed);
+        }
+        node.listening.store(true, Relaxed);
+    }
+    accept_loop(node, listener, stop, on_accept).await;
+    if what == "tls" {
+        node.listening.store(false, Relaxed);
     }
 }
 
@@ -356,7 +380,7 @@ pub async fn run(config: Config) -> i32 {
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "node": c.key.short_id(),
-            "listen": c.listen.to_string(),
+            "listen": if c.listen_auto { format!("{}:auto", c.listen.ip()) } else { c.listen.to_string() },
             "upstream": c.upstreams,
             "api": c.api,
             "max_conns": c.max_conns,
@@ -400,5 +424,48 @@ pub async fn run(config: Config) -> i32 {
 
 async fn listen_tls(node: Arc<Node>, addr: SocketAddr) {
     let stop = node.stop.clone();
-    listen(node, addr, "tls", stop, admit_tls).await;
+    if !node.config.listen_auto {
+        listen(node, addr, "tls", stop, admit_tls).await;
+        return;
+    }
+    // A port of its own choosing (docs/community-nodes.md, «Порт»): the one bound before (after a
+    // restart of this task) or remembered, else the first of `AUTO_PORTS` that is free, else a free
+    // high port. Remembered on the state volume, so the node keeps its port across restarts.
+    let mut last_warning: Option<Instant> = None;
+    loop {
+        if stop.is_cancelled() {
+            return;
+        }
+        let before = node.port.load(Relaxed);
+        let remembered = node.config.state_dir.as_deref().and_then(port::remembered);
+        match port::choose(addr.ip(), [before, remembered.unwrap_or(0)], crate::config::AUTO_PORTS) {
+            Ok((listener, chosen)) => {
+                if Some(chosen) != remembered {
+                    if let Some(dir) = node.config.state_dir.as_deref() {
+                        if let Err(e) = port::remember(dir, chosen) {
+                            log::warn("state_not_saved", json!({"error": e.to_string()}));
+                        }
+                    }
+                }
+                if before != 0 && before != chosen {
+                    log::warn("port_changed", json!({"from": before, "to": chosen}));
+                }
+                serve(&node, listener, "tls", &stop, &admit_tls).await;
+                return;
+            }
+            Err(e) => {
+                if last_warning.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
+                    log::warn(
+                        "bind_failed",
+                        json!({"what": "tls", "address": addr.ip().to_string(), "error": e.to_string()}),
+                    );
+                    last_warning = Some(Instant::now());
+                }
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    _ = sleep(Duration::from_secs(2)) => {}
+                }
+            }
+        }
+    }
 }

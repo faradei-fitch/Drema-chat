@@ -25,10 +25,22 @@ pub const DIRECTORY_KEY: &str = "iuq1j1ZRSKmDkGVdrY3ITlc8OUoT6uikprgn38td7Kw";
 
 pub const DEFAULT_PROBE_URL: &str = "https://drema.chat/core/drema_core_wasm_bg.wasm";
 
+/// The ports a node tries in turn when `DREMA_LISTEN` names none (docs/community-nodes.md,
+/// «Порт»): 443, then the other HTTPS ports that networks commonly let through. When all are
+/// taken, a free high port.
+pub const AUTO_PORTS: &[u16] = &[443, 8443, 2053, 2083, 2087, 2096];
+
+/// Where the node remembers the port it chose, on a volume of its own.
+pub const DEFAULT_STATE_DIR: &str = "/var/lib/drema-node";
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub key: NodeKey,
     pub listen: SocketAddr,
+    /// No port was given: the node chooses one (`AUTO_PORTS`) on `listen`'s address.
+    pub listen_auto: bool,
+    /// Where the chosen port is remembered; `None` — nowhere.
+    pub state_dir: Option<std::path::PathBuf>,
     pub http_listen: Option<SocketAddr>,
     pub health_listen: SocketAddr,
     pub upstreams: Vec<String>,
@@ -109,6 +121,22 @@ fn list(env: Env, name: &str, default: &[&str]) -> Vec<String> {
     }
 }
 
+/// `DREMA_LISTEN`: unset or `auto` — `[::]` and a port the node chooses; `<address>:auto` — that
+/// address and a chosen port; an address with a port — exactly that.
+fn listen_address(env: Env) -> Result<(SocketAddr, bool), String> {
+    let v = text(env, "DREMA_LISTEN").unwrap_or_else(|| "auto".into());
+    let bad = || format!("DREMA_LISTEN must be auto or an address with a port such as [::]:443, not {v:?}");
+    if v.eq_ignore_ascii_case("auto") {
+        return Ok((SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 443)), true));
+    }
+    if let Some(host) = v.strip_suffix(":auto") {
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let ip: std::net::IpAddr = host.parse().map_err(|_| bad())?;
+        return Ok((SocketAddr::new(ip, 443), true));
+    }
+    v.parse().map(|a| (a, false)).map_err(|_| bad())
+}
+
 /// Whether a URL may be used: https anywhere, http only to this machine (tests).
 pub fn url_allowed(url: &str) -> bool {
     match crate::http::Url::parse(url) {
@@ -165,9 +193,17 @@ impl Config {
                 v.parse().map_err(|_| format!("DREMA_HTTP_LISTEN must be an address such as 0.0.0.0:80, not {v:?}"))?,
             ),
         };
+        let (listen, listen_auto) = listen_address(env)?;
+        let state_dir = match text(env, "DREMA_STATE_DIR") {
+            Some(v) if v.eq_ignore_ascii_case("off") => None,
+            Some(v) => Some(v.into()),
+            None => Some(DEFAULT_STATE_DIR.into()),
+        };
         Ok(Config {
             key,
-            listen: address(env, "DREMA_LISTEN", "[::]:443")?,
+            listen,
+            listen_auto,
+            state_dir,
             http_listen,
             health_listen: address(env, "DREMA_HEALTH_LISTEN", "127.0.0.1:8442")?,
             upstreams,
@@ -248,6 +284,8 @@ mod tests {
         let env = env_of(&[("DREMA_NODE_KEY", &key)]);
         let c = Config::from_env(&env).unwrap();
         assert_eq!(c.listen, "[::]:443".parse().unwrap());
+        assert!(c.listen_auto);
+        assert_eq!(c.state_dir.as_deref(), Some(std::path::Path::new(DEFAULT_STATE_DIR)));
         assert_eq!(c.upstreams, vec!["nodes.drema.chat:443"]);
         assert_eq!(c.handshake, Duration::from_secs(10));
         assert_eq!(c.idle, Duration::from_secs(300));
@@ -269,6 +307,24 @@ mod tests {
             .unwrap()
             .probe_url
             .is_none());
+    }
+
+    #[test]
+    fn listen_choices() {
+        let key = NodeKey::generate().unwrap().encode();
+        let with = |v: &str| Config::from_env(&env_of(&[("DREMA_NODE_KEY", &key), ("DREMA_LISTEN", v)]));
+        let fixed = with("0.0.0.0:8443").unwrap();
+        assert_eq!((fixed.listen, fixed.listen_auto), ("0.0.0.0:8443".parse().unwrap(), false));
+        let auto = with("AUTO").unwrap();
+        assert_eq!((auto.listen, auto.listen_auto), ("[::]:443".parse().unwrap(), true));
+        let on_v4 = with("0.0.0.0:auto").unwrap();
+        assert_eq!((on_v4.listen, on_v4.listen_auto), ("0.0.0.0:443".parse().unwrap(), true));
+        let on_v6 = with("[::1]:auto").unwrap();
+        assert_eq!(on_v6.listen, "[::1]:443".parse().unwrap());
+        assert!(with("nonsense").is_err());
+        assert!(with("example.org:auto").is_err());
+        let off = Config::from_env(&env_of(&[("DREMA_NODE_KEY", &key), ("DREMA_STATE_DIR", "off")])).unwrap();
+        assert!(off.state_dir.is_none());
     }
 
     #[test]

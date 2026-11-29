@@ -103,3 +103,70 @@ pub fn rss_bytes() -> Option<u64> {
     let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kb * 1024)
 }
+
+/// CPU time this process has used, in seconds (Linux: user and system time from /proc/self/stat,
+/// in the kernel's fixed USER_HZ of 100 ticks a second); `None` elsewhere.
+pub fn cpu_seconds() -> Option<f64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    // The name of the command, in parentheses, may hold spaces: the fields are counted after it.
+    let rest = stat.get(stat.rfind(')')? + 1..)?;
+    let mut fields = rest.split_whitespace();
+    // After the name: state is field 3 of the line, utime 14 and stime 15.
+    let utime: u64 = fields.nth(11)?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    Some((utime + stime) as f64 / 100.0)
+}
+
+/// The share of the machine's CPUs (as many as this process may use) the node took between two
+/// readings, 0–100.
+#[derive(Debug, Default)]
+pub struct CpuMeter {
+    last: std::sync::Mutex<Option<(Instant, f64)>>,
+}
+
+impl CpuMeter {
+    pub fn sample(&self) -> Option<f64> {
+        self.sample_with(Instant::now(), cpu_seconds()?, cpus())
+    }
+
+    pub fn sample_with(&self, now: Instant, used: f64, cpus: usize) -> Option<f64> {
+        let mut last = self.last.lock().unwrap_or_else(|p| p.into_inner());
+        let before = last.replace((now, used));
+        let (at, was) = before?;
+        let wall = now.checked_duration_since(at)?.as_secs_f64();
+        if wall < 0.5 {
+            return None;
+        }
+        let share = (used - was).max(0.0) / wall / cpus.max(1) as f64 * 100.0;
+        Some((share.clamp(0.0, 100.0) * 10.0).round() / 10.0)
+    }
+}
+
+/// How many CPUs this process may use (the cgroup's quota included on Linux).
+pub fn cpus() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn cpu_share() {
+        let m = CpuMeter::default();
+        let t = Instant::now();
+        assert_eq!(m.sample_with(t, 10.0, 2), None);
+        assert_eq!(m.sample_with(t + Duration::from_secs(10), 15.0, 2), Some(25.0));
+        assert_eq!(m.sample_with(t + Duration::from_secs(20), 100.0, 2), Some(100.0));
+        // Too soon after the last reading: nothing to say.
+        assert_eq!(m.sample_with(t + Duration::from_millis(20_100), 100.0, 2), None);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn reads_own_cpu_time() {
+        assert!(cpu_seconds().is_some());
+    }
+}

@@ -122,10 +122,14 @@ pub fn body(node: &Node) -> Vec<u8> {
             "failures": s.upstream_failures.load(Relaxed),
         },
         "max_conns": node.config.max_conns,
+        "mem_limit_mb": node.config.memory_limit >> 20,
         "rss_mb": rss_bytes().map(|b| b >> 20),
         "list_serial": node.list_serial.load(Relaxed),
-        "public_port": node.config.listen.port(),
+        "public_port": node.public_port(),
     });
+    if let (Some(cpu), Some(map)) = (node.cpu.sample(), b.as_object_mut()) {
+        map.insert("cpu_pct".into(), json!(cpu));
+    }
     if let (Some(h), Some(map)) = (&node.config.public_host, b.as_object_mut()) {
         map.insert("public_host".into(), json!(h));
     }

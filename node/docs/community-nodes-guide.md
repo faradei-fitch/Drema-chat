@@ -28,7 +28,8 @@
 
 - VPS с публичным IPv4 (и, если есть, IPv6): 1 ядро, 512 МБ–1 ГБ памяти, любой диск. Подойдёт самый
   дешёвый тариф, обычно **3–5 € в месяц** (Hetzner, Contabo, OVH, Netcup, Aeza и т. п.).
-- Свободный порт **443/tcp** (на сервере не должно быть своего веб-сервера на 443).
+- Свободный порт **443/tcp** — лучше всего. Если 443 занят своим веб-сервером, узел сам займёт
+  8443, 2053, 2083, 2087 или 2096 (первый свободный) и запомнит его; тогда откройте этот порт.
 - Ubuntu 22.04/24.04 или Debian 12.
 - Ключ узла: напишите `@nodebot` в Drema — он выдаст строку вида `dn1_…`. Ключ привязан к вашему
   аккаунту; никому его не показывайте.
@@ -63,6 +64,7 @@ docker run -d --name drema-node --restart always \
   --memory 512m --pids-limit 256 --ulimit nofile=1048576:1048576 \
   --stop-timeout 30 \
   --log-opt max-size=10m --log-opt max-file=3 \
+  -v drema-node-state:/var/lib/drema-node \
   -e DREMA_NODE_KEY='dn1_ВАШ_КЛЮЧ' \
   ghcr.io/drema-chat/drema-node:stable
 ```
@@ -116,7 +118,8 @@ docker rm drema-node        # удалить
 | Что видно | Что сделать |
 |---|---|
 | `config` … `DREMA_NODE_KEY` в журнале, контейнер перезапускается | ключ не задан или скопирован не целиком — возьмите его в `@nodebot` заново |
-| `bind_failed` … `443` | порт занят: `sudo ss -ltnp 'sport = :443'`, остановите тот веб-сервер |
+| `bind_failed` … `443` | порт задан в `DREMA_LISTEN` и занят: `sudo ss -ltnp 'sport = :443'`, остановите тот веб-сервер или уберите `DREMA_LISTEN` |
+| `listening` … не `:443` | 443 был занят, узел выбрал другой порт: откройте его в файрволе; вернуть 443 — освободить его и удалить `state.json` в томе `node-state` |
 | `key_refused` | ключ отозван или неверен — получите новый в `@nodebot` |
 | `heartbeat_failed` | сервер Drema не отвечает с вашего сервера; узел работает дальше и сам переподключится |
 | `"upstream": {"ok": false}` | путь до Drema с вашего сервера закрыт или замерзает; узел сам пробует все адреса, обычно ничего делать не надо |
@@ -147,7 +150,8 @@ catalog after 7 days online.
 
 - A VPS with a public IPv4 (IPv6 too if available): 1 vCPU, 512 MB–1 GB RAM. The cheapest plan
   will do, typically **€3–5 a month**.
-- Port **443/tcp** free (no web server of your own on 443).
+- Port **443/tcp** free, ideally. If a web server of yours holds 443, the node takes the first free
+  one of 8443, 2053, 2083, 2087, 2096 and remembers it; open that port instead.
 - Ubuntu 22.04/24.04 or Debian 12.
 - A node key: message `@nodebot` in Drema to get a `dn1_…` string. It is tied to your account;
   keep it private.
@@ -179,6 +183,7 @@ docker run -d --name drema-node --restart always \
   --memory 512m --pids-limit 256 --ulimit nofile=1048576:1048576 \
   --stop-timeout 30 \
   --log-opt max-size=10m --log-opt max-file=3 \
+  -v drema-node-state:/var/lib/drema-node \
   -e DREMA_NODE_KEY='dn1_YOUR_KEY' \
   ghcr.io/drema-chat/drema-node:stable
 ```
@@ -225,7 +230,8 @@ with compose `docker compose down`. Revoke the key in `@nodebot`.
 | You see | Do |
 |---|---|
 | `config` … `DREMA_NODE_KEY`, the container restarts | the key is missing or cut short — get it again from `@nodebot` |
-| `bind_failed` … `443` | something else uses port 443: `sudo ss -ltnp 'sport = :443'` |
+| `bind_failed` … `443` | the port is set in `DREMA_LISTEN` and taken: `sudo ss -ltnp 'sport = :443'`, stop that server or drop `DREMA_LISTEN` |
+| `listening` … not `:443` | 443 was taken and the node chose another port: open it in the firewall; to go back to 443, free it and delete `state.json` in the `node-state` volume |
 | `key_refused` | the key was revoked or is wrong — get a new one |
 | `heartbeat_failed` | Drema's API is unreachable from your server; the node keeps working and reconnects |
 | `"upstream": {"ok": false}` | the way to Drema from your server is blocked or freezes; the node keeps trying every address |

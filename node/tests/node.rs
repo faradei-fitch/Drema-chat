@@ -283,8 +283,25 @@ async fn heartbeat_is_signed_and_the_clock_follows_the_server() {
     assert!(!beats.is_empty());
     assert!(beats.iter().all(|(ok, _)| *ok), "every heartbeat is signed right");
     let b = &beats[0].1;
-    for field in ["version", "uptime_s", "conns_open", "bytes_up", "bytes_down", "rejected", "upstream", "max_conns"] {
+    for field in [
+        "version",
+        "uptime_s",
+        "conns_open",
+        "bytes_up",
+        "bytes_down",
+        "rejected",
+        "upstream",
+        "max_conns",
+        "mem_limit_mb",
+    ] {
         assert!(b.get(field).is_some(), "{field} in {b}");
+    }
+    // The port the node really listens on, not the 0 it was told.
+    assert_eq!(b["public_port"].as_u64(), Some(node.addr.port() as u64));
+    // From the second heartbeat on, the share of CPU (Linux only: it is read from /proc).
+    if cfg!(target_os = "linux") {
+        let beats = w.api.beats.lock().unwrap().clone();
+        assert!(beats.iter().skip(1).all(|(_, b)| b["cpu_pct"].as_f64().is_some_and(|c| (0.0..=100.0).contains(&c))));
     }
     // With the corrected clock the edge accepts the signature.
     echo_check(node.addr, &w.tls, 10_000).await.unwrap();
@@ -296,6 +313,41 @@ async fn heartbeat_is_signed_and_the_clock_follows_the_server() {
     echo_check(node.addr, &w.tls, 10_000).await.unwrap();
     w.api.down.store(false, std::sync::atomic::Ordering::SeqCst);
     assert!(node.wait_event(|v| v["event"] == "heartbeat_ok", Duration::from_secs(20)).is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_chosen_port_is_remembered_and_reported() {
+    let w = world().await;
+    let edge = Edge::start(&w.key, &w.tls).await;
+    let dir = std::env::temp_dir().join(format!("drema-node-state-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    std::fs::write(dir.join("state.json"), format!("{{\"v\":1,\"port\":{free}}}")).unwrap();
+    let mut env = base_env(&w.key, &[&edge], &w.api, &w.list_key);
+    set(&mut env, "DREMA_LISTEN", "127.0.0.1:auto");
+    set(&mut env, "DREMA_STATE_DIR", dir.to_str().unwrap());
+    {
+        // The remembered port is taken first, and the heartbeat says so.
+        let node = NodeProc::start(&env);
+        assert_eq!(node.addr.port(), free);
+        echo_check(node.addr, &w.tls, 10_000).await.unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while !w.api.beats.lock().unwrap().iter().any(|(_, b)| b["public_port"].as_u64() == Some(free as u64)) {
+            assert!(Instant::now() < until, "a heartbeat with the chosen port");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    // Someone else holds that port now: the node takes another one and remembers it.
+    let _holder = std::net::TcpListener::bind(("127.0.0.1", free)).unwrap();
+    let node = NodeProc::start(&env);
+    assert_ne!(node.addr.port(), free);
+    echo_check(node.addr, &w.tls, 10_000).await.unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(saved["port"].as_u64(), Some(node.addr.port() as u64));
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

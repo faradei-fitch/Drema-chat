@@ -25,11 +25,15 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # Port 443 without root: the binary carries the one capability it needs, and the container runs
 # with every other one dropped (--cap-drop ALL --cap-add NET_BIND_SERVICE).
 RUN setcap cap_net_bind_service=+ep /drema-node && /drema-node version || true
+# The state volume (the chosen port): an empty directory the node's user owns, which a named volume
+# mounted there takes its owner from.
+RUN mkdir -p /state && chown 65532:65532 /state
 
 FROM scratch
 COPY --from=build /drema-node /drema-node
+COPY --from=build --chown=65532:65532 /state /var/lib/drema-node
 USER 65532:65532
-EXPOSE 443/tcp
+EXPOSE 443/tcp 8443/tcp 2053/tcp 2083/tcp 2087/tcp 2096/tcp
 STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 CMD ["/drema-node", "health"]
 ENTRYPOINT ["/drema-node"]
