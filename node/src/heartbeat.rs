@@ -201,6 +201,17 @@ async fn beat(node: &Arc<Node>) -> Beat {
 }
 
 pub async fn run(node: Arc<Node>) {
+    // The first heartbeat names the port the node chose: it waits for the listener a little (a port
+    // of 0 would make the server check the wrong port), and goes anyway if binding takes longer.
+    for _ in 0..100 {
+        if node.listening.load(Relaxed) {
+            break;
+        }
+        tokio::select! {
+            _ = node.stop.cancelled() => return,
+            _ = sleep(Duration::from_millis(50)) => {}
+        }
+    }
     let mut interval = node.config.heartbeat_interval;
     let mut backoff = Duration::from_secs(5);
     let mut refused_wait = Duration::from_secs(60);
