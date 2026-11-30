@@ -148,7 +148,7 @@ pub fn url_allowed(url: &str) -> bool {
 impl Config {
     pub fn from_env(env: Env) -> Result<Config, String> {
         let key = NodeKey::parse(&env("DREMA_NODE_KEY").unwrap_or_default()).map_err(|e: KeyError| e.to_string())?;
-        let upstreams = list(env, "DREMA_UPSTREAM", &["nodes.drema.chat:443"]);
+        let upstreams = list(env, "DREMA_UPSTREAM", &["nodes.drema.chat:8443"]);
         if upstreams.is_empty() || upstreams.iter().any(|u| !u.contains(':')) {
             return Err("DREMA_UPSTREAM must list host:port addresses".into());
         }
@@ -286,7 +286,7 @@ mod tests {
         assert_eq!(c.listen, "[::]:443".parse().unwrap());
         assert!(c.listen_auto);
         assert_eq!(c.state_dir.as_deref(), Some(std::path::Path::new(DEFAULT_STATE_DIR)));
-        assert_eq!(c.upstreams, vec!["nodes.drema.chat:443"]);
+        assert_eq!(c.upstreams, vec!["nodes.drema.chat:8443"]);
         assert_eq!(c.handshake, Duration::from_secs(10));
         assert_eq!(c.idle, Duration::from_secs(300));
         assert!(c.max_conns >= 512);
